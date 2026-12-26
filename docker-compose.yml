@@ -1,0 +1,96 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tomato-live-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tomato_live
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tomato_live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: tomato-live-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: tomato-live-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/tomato_live
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: dev_jwt_secret_change_me_in_production_123456
+      JWT_EXPIRES_IN: 1d
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      WEBHOOK_TOLERANCE_SECONDS: 300
+      ENABLE_EVAL_ENDPOINTS: "true"
+      DISPATCH_RADIUS_KM: 3
+      OFFER_TIMEOUT_SECONDS: 30
+      RIDER_OFFLINE_SECONDS: 60
+      DISPATCH_MAX_RETRIES: 5
+      OUTBOX_POLL_INTERVAL_MS: 500
+      ESTIMATED_RIDER_SPEED_KMH: 15
+    ports:
+      - "3000:3000"
+    command: >
+      sh -c "npx prisma migrate deploy && node src/server.js"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build: .
+    container_name: tomato-live-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/tomato_live
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: dev_jwt_secret_change_me_in_production_123456
+      JWT_EXPIRES_IN: 1d
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      WEBHOOK_TOLERANCE_SECONDS: 300
+      ENABLE_EVAL_ENDPOINTS: "true"
+      DISPATCH_RADIUS_KM: 3
+      OFFER_TIMEOUT_SECONDS: 30
+      RIDER_OFFLINE_SECONDS: 60
+      DISPATCH_MAX_RETRIES: 5
+      OUTBOX_POLL_INTERVAL_MS: 500
+      ESTIMATED_RIDER_SPEED_KMH: 15
+    command: ["node", "src/workers/index.js"]
+
+volumes:
+  postgres_data:
+  redis_data:
