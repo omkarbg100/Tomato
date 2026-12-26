@@ -1,91 +1,74 @@
 const bcrypt = require('bcryptjs');
-const { prisma } = require('../../config/database');
+const { User, Customer, Restaurant, Rider } = require('../../models');
 const { signToken } = require('../../utils/jwt');
 const { errors } = require('../../utils/errors');
 
 async function registerUser({ email, password, role, name, lat, lng, capacity }) {
-  const existing = await prisma.user.findUnique({ where: { email } });
+  const normalizedEmail = email.toLowerCase().trim();
+  const existing = await User.findOne({ email: normalizedEmail }).lean();
   if (existing) {
     throw errors.conflict('Email is already registered.', 'EMAIL_EXISTS');
   }
 
   const passwordHash = await bcrypt.hash(password, 10);
 
-  const result = await prisma.$transaction(async (tx) => {
-    const user = await tx.user.create({
-      data: {
-        email,
-        passwordHash,
-        role,
-        name: name || email.split('@')[0],
-      },
-    });
-
-    let actorId = user.id;
-
-    if (role === 'customer') {
-      const customer = await tx.customer.create({
-        data: {
-          userId: user.id,
-          lat: typeof lat === 'number' ? lat : null,
-          lng: typeof lng === 'number' ? lng : null,
-        },
-      });
-      actorId = customer.id;
-    } else if (role === 'restaurant') {
-      const restaurant = await tx.restaurant.create({
-        data: {
-          userId: user.id,
-          name: name || 'Restaurant',
-          lat: typeof lat === 'number' ? lat : 23.2599,
-          lng: typeof lng === 'number' ? lng : 77.4126,
-        },
-      });
-      actorId = restaurant.id;
-    } else if (role === 'rider') {
-      const rider = await tx.rider.create({
-        data: {
-          userId: user.id,
-          capacity: typeof capacity === 'number' ? capacity : 2,
-          active: true,
-        },
-      });
-      actorId = rider.id;
-    }
-
-    return { user, actorId };
+  const user = await User.create({
+    email: normalizedEmail,
+    passwordHash,
+    role,
+    name: name || normalizedEmail.split('@')[0],
   });
 
+  let actorId = user._id;
+
+  if (role === 'customer') {
+    const customer = await Customer.create({
+      userId: user._id,
+      lat: typeof lat === 'number' ? lat : null,
+      lng: typeof lng === 'number' ? lng : null,
+    });
+    actorId = customer._id;
+  } else if (role === 'restaurant') {
+    const restaurant = await Restaurant.create({
+      userId: user._id,
+      name: name || 'Restaurant',
+      lat: typeof lat === 'number' ? lat : 23.2599,
+      lng: typeof lng === 'number' ? lng : 77.4126,
+    });
+    actorId = restaurant._id;
+  } else if (role === 'rider') {
+    const rider = await Rider.create({
+      userId: user._id,
+      capacity: typeof capacity === 'number' ? capacity : 2,
+      reservedLoad: 0,
+      active: true,
+    });
+    actorId = rider._id;
+  }
+
   const token = signToken({
-    sub: result.user.id,
-    userId: result.user.id,
-    actorId: result.actorId,
-    role: result.user.role,
-    email: result.user.email,
+    sub: user._id,
+    userId: user._id,
+    actorId,
+    role: user.role,
+    email: user.email,
   });
 
   return {
     token,
     user: {
-      id: result.user.id,
-      actor_id: result.actorId,
-      email: result.user.email,
-      role: result.user.role,
-      name: result.user.name,
+      id: user._id,
+      actor_id: actorId,
+      email: user.email,
+      role: user.role,
+      name: user.name,
     },
   };
 }
 
 async function loginUser({ email, password }) {
-  const user = await prisma.user.findUnique({
-    where: { email },
-    include: {
-      customer: true,
-      restaurant: true,
-      rider: true,
-    },
-  });
-
+  const normalizedEmail = email.toLowerCase().trim();
+  const user = await User.findOne({ email: normalizedEmail }).lean();
   if (!user) {
     throw errors.unauthorized('Invalid email or password.', 'INVALID_CREDENTIALS');
   }
@@ -95,14 +78,21 @@ async function loginUser({ email, password }) {
     throw errors.unauthorized('Invalid email or password.', 'INVALID_CREDENTIALS');
   }
 
-  let actorId = user.id;
-  if (user.role === 'customer' && user.customer) actorId = user.customer.id;
-  if (user.role === 'restaurant' && user.restaurant) actorId = user.restaurant.id;
-  if (user.role === 'rider' && user.rider) actorId = user.rider.id;
+  let actorId = user._id;
+  if (user.role === 'customer') {
+    const c = await Customer.findOne({ userId: user._id }).lean();
+    if (c) actorId = c._id;
+  } else if (user.role === 'restaurant') {
+    const r = await Restaurant.findOne({ userId: user._id }).lean();
+    if (r) actorId = r._id;
+  } else if (user.role === 'rider') {
+    const r = await Rider.findOne({ userId: user._id }).lean();
+    if (r) actorId = r._id;
+  }
 
   const token = signToken({
-    sub: user.id,
-    userId: user.id,
+    sub: user._id,
+    userId: user._id,
     actorId,
     role: user.role,
     email: user.email,
@@ -111,7 +101,7 @@ async function loginUser({ email, password }) {
   return {
     token,
     user: {
-      id: user.id,
+      id: user._id,
       actor_id: actorId,
       email: user.email,
       role: user.role,

@@ -1,4 +1,4 @@
-const { prisma } = require('../config/database');
+const { OutboxEvent } = require('../models');
 const { enqueueDispatchJob } = require('../queues/dispatch.queue');
 const { getRedis, TRACKING_CHANNEL_PREFIX } = require('../config/redis');
 const env = require('../config/env');
@@ -13,11 +13,10 @@ async function publishOutboxBatch(batchSize = 50) {
   let publishedCount = 0;
 
   try {
-    const events = await prisma.outboxEvent.findMany({
-      where: { publishedAt: null },
-      orderBy: { createdAt: 'asc' },
-      take: batchSize,
-    });
+    const events = await OutboxEvent.find({ publishedAt: null })
+      .sort({ createdAt: 1 })
+      .limit(batchSize)
+      .lean();
 
     for (const evt of events) {
       try {
@@ -43,24 +42,21 @@ async function publishOutboxBatch(batchSize = 50) {
           );
         }
 
-        await prisma.outboxEvent.update({
-          where: { id: evt.id },
-          data: { publishedAt: new Date(), attempts: { increment: 1 } },
-        });
+        await OutboxEvent.updateOne(
+          { _id: evt._id },
+          { $set: { publishedAt: new Date() }, $inc: { attempts: 1 } }
+        );
         publishedCount += 1;
       } catch (err) {
         logger.error('Failed to publish outbox event', {
-          outboxId: evt.id,
+          outboxId: evt._id,
           eventType: evt.eventType,
           error: err.message,
         });
-        await prisma.outboxEvent.update({
-          where: { id: evt.id },
-          data: {
-            attempts: { increment: 1 },
-            lastError: err.message,
-          },
-        });
+        await OutboxEvent.updateOne(
+          { _id: evt._id },
+          { $inc: { attempts: 1 }, $set: { lastError: err.message } }
+        );
       }
     }
   } finally {

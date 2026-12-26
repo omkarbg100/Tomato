@@ -1,4 +1,4 @@
-const { prisma } = require('../../config/database');
+const { Order, Restaurant, RiderOffer } = require('../../models');
 const { getRiderLocationSnapshot } = require('../locations/locations.service');
 const { estimateEtaMinutes } = require('../../utils/geo');
 const env = require('../../config/env');
@@ -13,9 +13,6 @@ const DELAY_CATEGORY = {
   UNKNOWN: 'UNKNOWN',
 };
 
-/**
- * Deterministic, evidence-based delay classifier.
- */
 function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) {
   const facts = [];
   const nowMs = now.getTime();
@@ -28,7 +25,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
       delayed: false,
     };
   }
-
   if (order.status === 'CANCELLED') {
     return {
       category: DELAY_CATEGORY.UNKNOWN,
@@ -38,7 +34,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
     };
   }
 
-  // Payment delay
   if (order.status === 'PLACED' && order.paymentStatus !== 'SUCCEEDED') {
     const minutesWaiting = Math.round((nowMs - new Date(order.createdAt).getTime()) / 60000);
     if (minutesWaiting >= 2) {
@@ -52,7 +47,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
     }
   }
 
-  // Restaurant preparation delay
   if (order.status === 'ACCEPTED' && order.acceptedAt) {
     const prepMinutes = Math.round((nowMs - new Date(order.acceptedAt).getTime()) / 60000);
     if (prepMinutes >= 15) {
@@ -66,7 +60,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
     }
   }
 
-  // Rider unavailable / assignment delay when READY without assigned rider
   if (order.status === 'READY' && !order.assignedRiderId) {
     const expiredOffers = offers.filter((o) => o.status === 'EXPIRED').length;
     const readyMinutes = order.readyAt
@@ -98,7 +91,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
     }
   }
 
-  // Rider location stale
   if (order.assignedRiderId && riderLocation && riderLocation.is_stale) {
     facts.push(
       `Assigned rider location was last updated ${riderLocation.age_seconds} second(s) ago (stale threshold: ${env.RIDER_OFFLINE_SECONDS}s).`
@@ -111,7 +103,6 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
     };
   }
 
-  // Traffic delay indicator when rider is moving slowly after pickup
   if (
     order.status === 'PICKED_UP' &&
     riderLocation &&
@@ -138,33 +129,11 @@ function classifyDelay({ order, riderLocation, offers = [], now = new Date() }) 
   };
 }
 
-// --- Restricted backend tools for AI support ---
-
 async function getOrderStatusTool(orderId) {
-  const order = await prisma.order.findUnique({
-    where: { id: orderId },
-    select: {
-      id: true,
-      status: true,
-      total: true,
-      paymentStatus: true,
-      assignedRiderId: true,
-      acceptedAt: true,
-      readyAt: true,
-      pickedUpAt: true,
-      deliveredAt: true,
-      cancelledAt: true,
-      dispatchAttempts: true,
-      lastDispatchError: true,
-      createdAt: true,
-      updatedAt: true,
-      deliveryLat: true,
-      deliveryLng: true,
-      restaurant: { select: { name: true, lat: true, lng: true } },
-    },
-  });
+  const order = await Order.findById(orderId).lean();
   if (!order) return null;
-  return order;
+  const restaurant = await Restaurant.findById(order.restaurantId).lean();
+  return { ...order, id: order._id, restaurant: restaurant || { lat: null, lng: null } };
 }
 
 async function getRiderLocationTool(riderId) {
@@ -211,23 +180,16 @@ async function calculateOrderEtaTool(order, riderLocation) {
 }
 
 async function getDelayInformationTool(order) {
-  const offers = await prisma.riderOffer.findMany({
-    where: { orderId: order.id },
-    select: { status: true, createdAt: true, expiresAt: true },
-  });
+  const offers = await RiderOffer.find({ orderId: order.id }).lean();
   const riderLocation = await getRiderLocationTool(order.assignedRiderId);
   return classifyDelay({ order, riderLocation, offers });
 }
 
 async function answerSupportQuestion({ question, orderId, user }) {
-  // Resolve order strictly within authenticated user's ownership
   let resolvedOrderId = orderId;
   if (!resolvedOrderId) {
-    const latest = await prisma.order.findFirst({
-      where: user.role === 'customer' ? { customerId: user.actorId } : {},
-      orderBy: { createdAt: 'desc' },
-      select: { id: true },
-    });
+    const query = user.role === 'customer' ? { customerId: user.actorId } : {};
+    const latest = await Order.findOne(query).sort({ createdAt: -1 }).lean();
     if (!latest) {
       return {
         answer: 'I could not find any order associated with your account.',
@@ -238,14 +200,10 @@ async function answerSupportQuestion({ question, orderId, user }) {
         sources: [],
       };
     }
-    resolvedOrderId = latest.id;
+    resolvedOrderId = latest._id;
   }
 
-  // Ownership check before running any tools
-  const ownership = await prisma.order.findUnique({
-    where: { id: resolvedOrderId },
-    select: { id: true, customerId: true },
-  });
+  const ownership = await Order.findById(resolvedOrderId).lean();
   if (!ownership) {
     return {
       answer: 'I could not find that order.',

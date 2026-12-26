@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const env = require('../config/env');
-const { prisma } = require('../config/database');
+const { User, Rider, Restaurant, MenuItem, Customer } = require('../models');
 const {
   getRedis,
   REDIS_GEO_KEY,
@@ -62,120 +62,98 @@ router.post('/actors', validate(actorsSchema), async (req, res, next) => {
       const lat = near.lat + jitterLat;
       const lng = near.lng + jitterLng;
 
-      const created = await prisma.$transaction(async (tx) => {
-        const user = await tx.user.create({
-          data: {
-            email: `eval_rider_${batchId}_${i}@tomato.local`,
-            passwordHash,
-            role: 'rider',
-            name: `Eval Rider ${i}`,
-          },
-        });
-        const rider = await tx.rider.create({
-          data: {
-            userId: user.id,
-            capacity: riderCapacity,
-            active: true,
-            lastSeenAt: new Date(nowMs),
-          },
-        });
-        return { user, rider };
+      const user = await User.create({
+        email: `eval_rider_${batchId}_${i}@tomato.local`,
+        passwordHash,
+        role: 'rider',
+        name: `Eval Rider ${i}`,
+      });
+      const rider = await Rider.create({
+        userId: user._id,
+        capacity: riderCapacity,
+        reservedLoad: 0,
+        active: true,
+        lastSeenAt: new Date(nowMs),
       });
 
       await redis
         .pipeline()
-        .geoadd(REDIS_GEO_KEY, lng, lat, created.rider.id)
-        .hset(RIDER_LAST_SEEN_KEY, created.rider.id, String(nowMs))
+        .geoadd(REDIS_GEO_KEY, lng, lat, rider._id)
+        .hset(RIDER_LAST_SEEN_KEY, rider._id, String(nowMs))
         .exec();
 
       const token = signToken({
-        sub: created.user.id,
-        userId: created.user.id,
-        actorId: created.rider.id,
+        sub: user._id,
+        userId: user._id,
+        actorId: rider._id,
         role: 'rider',
-        email: created.user.email,
+        email: user.email,
       });
 
       riders.push({
-        id: created.rider.id,
+        id: rider._id,
         token,
-        capacity: created.rider.capacity,
+        capacity: rider.capacity,
       });
     }
 
     for (let i = 1; i <= restaurantCount; i++) {
-      const created = await prisma.$transaction(async (tx) => {
-        const user = await tx.user.create({
-          data: {
-            email: `eval_restaurant_${batchId}_${i}@tomato.local`,
-            passwordHash,
-            role: 'restaurant',
-            name: `Eval Restaurant ${i}`,
-          },
-        });
-        const restaurant = await tx.restaurant.create({
-          data: {
-            userId: user.id,
-            name: `Eval Restaurant ${i}`,
-            lat: near.lat,
-            lng: near.lng,
-          },
-        });
-        await tx.menuItem.create({
-          data: {
-            restaurantId: restaurant.id,
-            name: 'Standard Meal',
-            price: 499,
-            available: true,
-          },
-        });
-        return { user, restaurant };
+      const user = await User.create({
+        email: `eval_restaurant_${batchId}_${i}@tomato.local`,
+        passwordHash,
+        role: 'restaurant',
+        name: `Eval Restaurant ${i}`,
+      });
+      const restaurant = await Restaurant.create({
+        userId: user._id,
+        name: `Eval Restaurant ${i}`,
+        lat: near.lat,
+        lng: near.lng,
+      });
+      await MenuItem.create({
+        restaurantId: restaurant._id,
+        name: 'Standard Meal',
+        price: 499,
+        available: true,
       });
 
       const token = signToken({
-        sub: created.user.id,
-        userId: created.user.id,
-        actorId: created.restaurant.id,
+        sub: user._id,
+        userId: user._id,
+        actorId: restaurant._id,
         role: 'restaurant',
-        email: created.user.email,
+        email: user.email,
       });
 
       restaurants.push({
-        id: created.restaurant.id,
+        id: restaurant._id,
         token,
       });
     }
 
     for (let i = 1; i <= customerCount; i++) {
-      const created = await prisma.$transaction(async (tx) => {
-        const user = await tx.user.create({
-          data: {
-            email: `eval_customer_${batchId}_${i}@tomato.local`,
-            passwordHash,
-            role: 'customer',
-            name: `Eval Customer ${i}`,
-          },
-        });
-        const customer = await tx.customer.create({
-          data: {
-            userId: user.id,
-            lat: near.lat + 0.01,
-            lng: near.lng + 0.01,
-          },
-        });
-        return { user, customer };
+      const user = await User.create({
+        email: `eval_customer_${batchId}_${i}@tomato.local`,
+        passwordHash,
+        role: 'customer',
+        name: `Eval Customer ${i}`,
+      });
+      const customer = await Customer.create({
+        userId: user._id,
+        lat: near.lat + 0.01,
+        lng: near.lng + 0.01,
       });
 
       const token = signToken({
-        sub: created.user.id,
-        userId: created.user.id,
-        actorId: created.customer.id,
+        sub: user._id,
+        userId: user._id,
+        actorId: customer._id,
         role: 'customer',
-        email: created.user.email,
+        email: user.email,
       });
 
       customers.push({
-        id: created.customer.id,
+        id: customer._id,
         token,
       });
     }

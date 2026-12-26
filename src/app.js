@@ -2,7 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const swaggerUi = require('swagger-ui-express');
-const { prisma } = require('./config/database');
+const { isDatabaseReady } = require('./config/database');
 const { getRedis } = require('./config/redis');
 const openApiSpec = require('./docs/openapi');
 const authRoutes = require('./routes/auth.routes');
@@ -44,7 +44,9 @@ app.get('/health', (_req, res) => {
 
 app.get('/ready', async (_req, res) => {
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    if (!isDatabaseReady()) {
+      return res.status(503).json({ status: 'not_ready', error: 'MongoDB not connected' });
+    }
     const redis = getRedis();
     await redis.ping();
     return res.status(200).json({ status: 'ready' });

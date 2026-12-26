@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const env = require('../../config/env');
-const { prisma } = require('../../config/database');
+const { Order, Payment, WebhookEvent } = require('../../models');
 const { errors } = require('../../utils/errors');
 
 function parseSignatureHeader(header) {
@@ -21,7 +21,12 @@ function parseSignatureHeader(header) {
     if (key === 'v1') signature = value;
   }
 
-  if (!timestamp || !signature || !/^\d+$/.test(timestamp) || !/^[a-fA-F0-9]+$/.test(signature)) {
+  if (
+    !timestamp ||
+    !signature ||
+    !/^\d+$/.test(timestamp) ||
+    !/^[a-fA-F0-9]+$/.test(signature)
+  ) {
     return null;
   }
 
@@ -34,7 +39,9 @@ function parseSignatureHeader(header) {
 function computeSignature(secret, timestamp, rawBodyBuffer) {
   const payload = Buffer.concat([
     Buffer.from(`${timestamp}.`, 'utf8'),
-    Buffer.isBuffer(rawBodyBuffer) ? rawBodyBuffer : Buffer.from(String(rawBodyBuffer), 'utf8'),
+    Buffer.isBuffer(rawBodyBuffer)
+      ? rawBodyBuffer
+      : Buffer.from(String(rawBodyBuffer), 'utf8'),
   ]);
   return crypto.createHmac('sha256', secret).update(payload).digest('hex');
 }
@@ -115,119 +122,86 @@ async function processPaymentWebhook({ rawBody, signatureHeader }) {
   const orderId = event.data.order_id;
   const amount = event.data.amount;
 
+  const existingEvent = await WebhookEvent.findOne({ eventId }).lean();
+  if (existingEvent) {
+    return {
+      received: true,
+      duplicate: true,
+      event_id: eventId,
+      outcome: existingEvent.outcome,
+    };
+  }
+
+  if (event.type !== 'payment.succeeded') {
+    await WebhookEvent.create({
+      eventId,
+      eventType: event.type,
+      orderId,
+      outcome: 'IGNORED_EVENT_TYPE',
+    });
+    return {
+      received: true,
+      duplicate: false,
+      event_id: eventId,
+      outcome: 'IGNORED_EVENT_TYPE',
+    };
+  }
+
+  const order = await Order.findById(orderId).lean();
+  if (!order) {
+    throw errors.notFound('Order referenced by webhook not found.', 'ORDER_NOT_FOUND');
+  }
+  if (Number(order.total) !== Number(amount)) {
+    throw errors.unprocessable(
+      'Payment amount does not match order total.',
+      'AMOUNT_MISMATCH',
+      { expected: order.total, received: amount }
+    );
+  }
+
   try {
-    return await prisma.$transaction(async (tx) => {
-      // Check deduplication first
-      const existingEvent = await tx.webhookEvent.findUnique({
-        where: { eventId },
-      });
-      if (existingEvent) {
-        return {
-          received: true,
-          duplicate: true,
-          event_id: eventId,
-          outcome: existingEvent.outcome,
-        };
-      }
-
-      if (event.type !== 'payment.succeeded') {
-        await tx.webhookEvent.create({
-          data: {
-            eventId,
-            eventType: event.type,
-            orderId,
-            outcome: 'IGNORED_EVENT_TYPE',
-          },
-        });
-        return {
-          received: true,
-          duplicate: false,
-          event_id: eventId,
-          outcome: 'IGNORED_EVENT_TYPE',
-        };
-      }
-
-      const lockedOrders = await tx.$queryRaw`
-        SELECT id, total, status, payment_status
-        FROM orders
-        WHERE id = ${orderId}
-        FOR UPDATE
-      `;
-
-      if (!lockedOrders || lockedOrders.length === 0) {
-        throw errors.notFound('Order referenced by webhook not found.', 'ORDER_NOT_FOUND');
-      }
-
-      const order = lockedOrders[0];
-      if (Number(order.total) !== Number(amount)) {
-        throw errors.unprocessable(
-          'Payment amount does not match order total.',
-          'AMOUNT_MISMATCH',
-          { expected: order.total, received: amount }
-        );
-      }
-
-      await tx.webhookEvent.create({
-        data: {
-          eventId,
-          eventType: event.type,
-          orderId,
-          outcome: 'PROCESSED',
-        },
-      });
-
-      const existingPayment = await tx.payment.findFirst({
-        where: { orderId },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (existingPayment) {
-        await tx.payment.update({
-          where: { id: existingPayment.id },
-          data: {
-            status: 'SUCCEEDED',
-            providerReference: eventId,
-          },
-        });
-      } else {
-        await tx.payment.create({
-          data: {
-            orderId,
-            amount,
-            status: 'SUCCEEDED',
-            providerReference: eventId,
-          },
-        });
-      }
-
-      await tx.order.update({
-        where: { id: orderId },
-        data: { paymentStatus: 'SUCCEEDED' },
-      });
-
-      return {
-        received: true,
-        duplicate: false,
-        event_id: eventId,
-        order_id: orderId,
-        outcome: 'PROCESSED',
-      };
+    await WebhookEvent.create({
+      eventId,
+      eventType: event.type,
+      orderId,
+      outcome: 'PROCESSED',
     });
   } catch (err) {
-    // Handle concurrent duplicate webhook delivery cleanly
-    if (err && err.code === 'P2002') {
-      const winner = await prisma.webhookEvent.findUnique({ where: { eventId } });
-      if (winner) {
-        return {
-          received: true,
-          duplicate: true,
-          event_id: eventId,
-          outcome: winner.outcome,
-        };
-      }
+    if (err && err.code === 11000) {
+      const winner = await WebhookEvent.findOne({ eventId }).lean();
+      return {
+        received: true,
+        duplicate: true,
+        event_id: eventId,
+        outcome: winner ? winner.outcome : 'PROCESSED',
+      };
     }
     throw err;
   }
+
+  const existingPayment = await Payment.findOne({ orderId }).sort({ createdAt: -1 });
+  if (existingPayment) {
+    existingPayment.status = 'SUCCEEDED';
+    existingPayment.providerReference = eventId;
+    await existingPayment.save();
+  } else {
+    await Payment.create({
+      orderId,
+      amount,
+      status: 'SUCCEEDED',
+      providerReference: eventId,
+    });
+  }
+
+  await Order.updateOne({ _id: orderId }, { $set: { paymentStatus: 'SUCCEEDED' } });
+
+  return {
+    received: true,
+    duplicate: false,
+    event_id: eventId,
+    order_id: orderId,
+    outcome: 'PROCESSED',
+  };
 }
 
 module.exports = {

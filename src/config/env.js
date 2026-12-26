@@ -13,9 +13,8 @@ function parsePositiveFloat(value, fallback) {
 const env = {
   NODE_ENV: process.env.NODE_ENV || 'development',
   PORT: parsePositiveInt(process.env.PORT, 3000),
-  DATABASE_URL:
-    process.env.DATABASE_URL ||
-    'postgresql://postgres:postgres@localhost:5432/tomato_live',
+  MONGODB_URI:
+    process.env.MONGODB_URI || 'mongodb://localhost:27017/tomato_live',
   REDIS_URL: process.env.REDIS_URL || 'redis://localhost:6379',
   JWT_SECRET:
     process.env.JWT_SECRET || 'dev_jwt_secret_change_me_in_production_123456',

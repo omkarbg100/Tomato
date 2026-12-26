@@ -2,7 +2,8 @@ const request = require('supertest');
 const crypto = require('crypto');
 const app = require('../../src/app');
 const env = require('../../src/config/env');
-const { prisma, disconnectDatabase } = require('../../src/config/database');
+const { connectDatabase, disconnectDatabase } = require('../../src/config/database');
+const { Restaurant, RiderOffer, Assignment } = require('../../src/models');
 const {
   getRedis,
   RIDER_LAST_SEEN_KEY,
@@ -13,7 +14,6 @@ const {
   dispatchOrder,
   expireOfferAndRedispatch,
 } = require('../../src/modules/dispatch/dispatch.service');
-const { publishOutboxBatch } = require('../../src/workers/outbox.worker');
 const { closeQueues } = require('../../src/queues/dispatch.queue');
 
 function signWebhook(bodyString, timestamp = Math.floor(Date.now() / 1000)) {
@@ -85,13 +85,17 @@ async function createPaidReadyOrder({ customer, restaurant, itemId, idempotencyK
   return readyRes.body;
 }
 
+beforeAll(async () => {
+  await connectDatabase();
+}, 20000);
+
 afterAll(async () => {
   await closeQueues();
   await closeRedis();
   await disconnectDatabase();
 });
 
-describe('API, Idempotency, Webhook & Dispatch Integration', () => {
+describe('API, Idempotency, Webhook & Dispatch Integration (MongoDB + Redis)', () => {
   test('idempotent order creation replays same order and rejects changed payload with 409', async () => {
     const actors = await createTestActors({ riders: 1, restaurants: 1, customers: 1 });
     const item = await getFirstMenuItem(actors.restaurants[0].id);
@@ -152,7 +156,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
       data: { order_id: order.id, amount: order.total },
     });
 
-    // Forged signature
     const forged = await request(app)
       .post('/api/payments/webhook')
       .set('Content-Type', 'application/json')
@@ -160,7 +163,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
       .send(body);
     expect(forged.status).toBe(401);
 
-    // Stale timestamp
     const stale = await request(app)
       .post('/api/payments/webhook')
       .set('Content-Type', 'application/json')
@@ -168,7 +170,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
       .send(body);
     expect(stale.status).toBe(401);
 
-    // Valid event
     const ok1 = await request(app)
       .post('/api/payments/webhook')
       .set('Content-Type', 'application/json')
@@ -177,7 +178,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
     expect(ok1.status).toBe(200);
     expect(ok1.body.duplicate).toBe(false);
 
-    // Duplicate event
     const ok2 = await request(app)
       .post('/api/payments/webhook')
       .set('Content-Type', 'application/json')
@@ -198,14 +198,13 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
     const restaurant = actors.restaurants[0];
     const item = await getFirstMenuItem(restaurant.id);
 
-    // Isolate this rider's GEO vicinity slightly far from any previous test riders
     const redis = getRedis();
     const isolatedLat = 24.1;
     const isolatedLng = 78.1;
-    await prisma.restaurant.update({
-      where: { id: restaurant.id },
-      data: { lat: isolatedLat, lng: isolatedLng },
-    });
+    await Restaurant.updateOne(
+      { _id: restaurant.id },
+      { $set: { lat: isolatedLat, lng: isolatedLng } }
+    );
     await redis.geoadd(REDIS_GEO_KEY, isolatedLng, isolatedLat, rider.id);
     await redis.hset(RIDER_LAST_SEEN_KEY, rider.id, String(Date.now()));
 
@@ -222,7 +221,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
       idempotencyKey: `race-b-${Date.now()}`,
     });
 
-    // Trigger concurrent dispatch for BOTH orders targeting the single capacity=1 rider
     await Promise.all([
       dispatchOrder(orderA.id),
       dispatchOrder(orderA.id),
@@ -237,7 +235,6 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
     const offer = offersRes.body.offers[0];
     expect(Object.keys(offer).sort()).toEqual(['offer_id', 'order_id']);
 
-    // Two simultaneous accepts on the same offer: exactly one succeeds
     const [acc1, acc2] = await Promise.all([
       request(app)
         .post(`/api/riders/${rider.id}/offers/${offer.offer_id}/accept`)
@@ -246,19 +243,17 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
         .post(`/api/riders/${rider.id}/offers/${offer.offer_id}/accept`)
         .set('Authorization', `Bearer ${rider.token}`),
     ]);
-    const statuses = [acc1.status, acc2.status].sort();
-    expect(statuses).toEqual([200, 409]);
+    expect([acc1.status, acc2.status].sort()).toEqual([200, 409]);
 
-    // Timeout job running after acceptance must NOT undo assignment
     const timeoutRes = await expireOfferAndRedispatch(offer.offer_id);
-    expect(timeoutRes.status).toMatch(/ALREADY_ACCEPTED|NOOP/);
+    expect(timeoutRes.status).toMatch(/ALREADY_ACCEPTED/);
 
-    const activeAssignments = await prisma.assignment.findMany({
-      where: { orderId: offer.order_id, status: 'ACTIVE' },
-    });
+    const activeAssignments = await Assignment.find({
+      orderId: offer.order_id,
+      status: 'ACTIVE',
+    }).lean();
     expect(activeAssignments).toHaveLength(1);
 
-    // Grounded AI support reports real order status
     const supportOwner =
       offer.order_id === orderA.id ? actors.customers[0] : actors.customers[1];
     const supportRes = await request(app)
@@ -283,10 +278,10 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
     const item = await getFirstMenuItem(restaurant.id);
 
     const redis = getRedis();
-    await prisma.restaurant.update({
-      where: { id: restaurant.id },
-      data: { lat: 24.5, lng: 78.5 },
-    });
+    await Restaurant.updateOne(
+      { _id: restaurant.id },
+      { $set: { lat: 24.5, lng: 78.5 } }
+    );
     await redis.geoadd(REDIS_GEO_KEY, 78.5, 24.5, rider.id);
     await redis.hset(RIDER_LAST_SEEN_KEY, rider.id, String(Date.now()));
 
@@ -298,16 +293,16 @@ describe('API, Idempotency, Webhook & Dispatch Integration', () => {
     });
 
     await dispatchOrder(order.id);
-    const offer = await prisma.riderOffer.findFirst({ where: { orderId: order.id } });
+    const offer = await RiderOffer.findOne({ orderId: order.id }).lean();
     expect(offer).toBeTruthy();
 
-    // Force DB expiry in the past
-    await prisma.$executeRaw`
-      UPDATE rider_offers SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = ${offer.id}
-    `;
+    await RiderOffer.updateOne(
+      { _id: offer._id },
+      { $set: { expiresAt: new Date(Date.now() - 10000) } }
+    );
 
     const acceptRes = await request(app)
-      .post(`/api/riders/${rider.id}/offers/${offer.id}/accept`)
+      .post(`/api/riders/${rider.id}/offers/${offer._id}/accept`)
       .set('Authorization', `Bearer ${rider.token}`);
     expect(acceptRes.status).toBe(410);
   });

@@ -7,15 +7,11 @@ const {
   TRACKING_CHANNEL_PREFIX,
 } = require('../../config/redis');
 const { estimateEtaMinutes } = require('../../utils/geo');
-const { prisma } = require('../../config/database');
+const { Order, Restaurant } = require('../../models');
 const { errors } = require('../../utils/errors');
 
 const RIDER_META_PREFIX = 'rider:meta:';
 
-/**
- * Ingest rider location ping into Redis GEO and last-seen metadata.
- * Does NOT write synchronously to PostgreSQL.
- */
 async function updateRiderLocation({ riderId, lat, lng, heading, speed, user }) {
   if (user.role === 'rider' && user.actorId !== riderId) {
     throw errors.forbidden('Riders can only update their own location.');
@@ -42,32 +38,27 @@ async function updateRiderLocation({ riderId, lat, lng, heading, speed, user }) 
   pipeline.expire(`${RIDER_META_PREFIX}${riderId}`, env.RIDER_OFFLINE_SECONDS * 10);
   await pipeline.exec();
 
-  // Publish live tracking event for any active orders assigned to this rider
   const activeOrderIds = await redis.smembers(`${RIDER_ACTIVE_ORDER_PREFIX}${riderId}`);
   if (activeOrderIds && activeOrderIds.length > 0) {
-    const orders = await prisma.order.findMany({
-      where: {
-        id: { in: activeOrderIds },
-        status: { in: ['READY', 'PICKED_UP'] },
-      },
-      select: {
-        id: true,
-        deliveryLat: true,
-        deliveryLng: true,
-        restaurant: { select: { lat: true, lng: true } },
-        status: true,
-      },
-    });
+    const orders = await Order.find({
+      _id: { $in: activeOrderIds },
+      status: { $in: ['READY', 'PICKED_UP'] },
+    }).lean();
+
+    const restaurantIds = [...new Set(orders.map((o) => o.restaurantId))];
+    const restaurants = await Restaurant.find({ _id: { $in: restaurantIds } }).lean();
+    const restMap = new Map(restaurants.map((r) => [r._id, r]));
 
     for (const order of orders) {
+      const rest = restMap.get(order.restaurantId);
       const targetLat =
-        order.status === 'READY'
-          ? order.restaurant.lat
-          : order.deliveryLat ?? order.restaurant.lat;
+        order.status === 'READY' && rest
+          ? rest.lat
+          : order.deliveryLat ?? (rest ? rest.lat : null);
       const targetLng =
-        order.status === 'READY'
-          ? order.restaurant.lng
-          : order.deliveryLng ?? order.restaurant.lng;
+        order.status === 'READY' && rest
+          ? rest.lng
+          : order.deliveryLng ?? (rest ? rest.lng : null);
 
       const etaMinutes = estimateEtaMinutes({
         fromLat: lat,
@@ -83,11 +74,11 @@ async function updateRiderLocation({ riderId, lat, lng, heading, speed, user }) 
       });
 
       await redis.publish(
-        `${TRACKING_CHANNEL_PREFIX}${order.id}`,
+        `${TRACKING_CHANNEL_PREFIX}${order._id}`,
         JSON.stringify({
           event: 'rider.location',
           data: {
-            order_id: order.id,
+            order_id: order._id,
             rider_id: riderId,
             lat,
             lng,
@@ -111,9 +102,6 @@ async function updateRiderLocation({ riderId, lat, lng, heading, speed, user }) 
   };
 }
 
-/**
- * Retrieve rider's current position and freshness from Redis.
- */
 async function getRiderLocationSnapshot(riderId) {
   const redis = getRedis();
   const [lastSeenRaw, posResult, meta] = await Promise.all([
@@ -122,14 +110,10 @@ async function getRiderLocationSnapshot(riderId) {
     redis.hgetall(`${RIDER_META_PREFIX}${riderId}`),
   ]);
 
-  if (!lastSeenRaw) {
-    return null;
-  }
+  if (!lastSeenRaw) return null;
 
   const lastSeenMs = Number.parseInt(lastSeenRaw, 10);
-  if (!Number.isFinite(lastSeenMs)) {
-    return null;
-  }
+  if (!Number.isFinite(lastSeenMs)) return null;
 
   const ageSeconds = (Date.now() - lastSeenMs) / 1000;
   const isStale = ageSeconds > env.RIDER_OFFLINE_SECONDS;
@@ -144,9 +128,7 @@ async function getRiderLocationSnapshot(riderId) {
     lng = Number.parseFloat(meta.lng);
   }
 
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-    return null;
-  }
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
 
   return {
     rider_id: riderId,
@@ -160,9 +142,6 @@ async function getRiderLocationSnapshot(riderId) {
   };
 }
 
-/**
- * Check whether a rider is currently online/fresh in Redis.
- */
 async function isRiderFresh(riderId, maxOfflineSeconds = env.RIDER_OFFLINE_SECONDS) {
   const redis = getRedis();
   const lastSeenRaw = await redis.hget(RIDER_LAST_SEEN_KEY, riderId);
@@ -172,9 +151,6 @@ async function isRiderFresh(riderId, maxOfflineSeconds = env.RIDER_OFFLINE_SECON
   return Date.now() - lastSeenMs <= maxOfflineSeconds * 1000;
 }
 
-/**
- * Search nearby riders using Redis GEOSEARCH and filter out stale riders.
- */
 async function findNearbyFreshRiders({
   lat,
   lng,
@@ -197,9 +173,7 @@ async function findNearbyFreshRiders({
     count
   );
 
-  if (!raw || raw.length === 0) {
-    return [];
-  }
+  if (!raw || raw.length === 0) return [];
 
   const excluded = new Set(excludeRiderIds);
   const candidates = raw
@@ -209,9 +183,7 @@ async function findNearbyFreshRiders({
     }))
     .filter((c) => !excluded.has(c.riderId));
 
-  if (candidates.length === 0) {
-    return [];
-  }
+  if (candidates.length === 0) return [];
 
   const lastSeenValues = await redis.hmget(
     RIDER_LAST_SEEN_KEY,
@@ -220,7 +192,7 @@ async function findNearbyFreshRiders({
   const nowMs = Date.now();
   const maxAgeMs = env.RIDER_OFFLINE_SECONDS * 1000;
 
-  return candidates.filter((c, idx) => {
+  return candidates.filter((_c, idx) => {
     const rawTs = lastSeenValues[idx];
     if (!rawTs) return false;
     const ts = Number.parseInt(rawTs, 10);
@@ -228,9 +200,6 @@ async function findNearbyFreshRiders({
   });
 }
 
-/**
- * Periodic cleanup of stale riders from the GEO index.
- */
 async function removeStaleRiders() {
   const redis = getRedis();
   const allLastSeen = await redis.hgetall(RIDER_LAST_SEEN_KEY);

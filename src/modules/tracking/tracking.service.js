@@ -1,4 +1,4 @@
-const { prisma } = require('../../config/database');
+const { Order, Restaurant } = require('../../models');
 const {
   createRedisConnection,
   TRACKING_CHANNEL_PREFIX,
@@ -8,7 +8,7 @@ const { estimateEtaMinutes } = require('../../utils/geo');
 const env = require('../../config/env');
 const { errors } = require('../../utils/errors');
 
-async function buildOrderSnapshot(order) {
+async function buildOrderSnapshot(order, restaurant) {
   let rider = null;
   let etaMinutes = null;
 
@@ -24,13 +24,13 @@ async function buildOrderSnapshot(order) {
       };
 
       const targetLat =
-        order.status === 'READY'
-          ? order.restaurant.lat
-          : order.deliveryLat ?? order.restaurant.lat;
+        order.status === 'READY' && restaurant
+          ? restaurant.lat
+          : order.deliveryLat ?? (restaurant ? restaurant.lat : null);
       const targetLng =
-        order.status === 'READY'
-          ? order.restaurant.lng
-          : order.deliveryLng ?? order.restaurant.lng;
+        order.status === 'READY' && restaurant
+          ? restaurant.lng
+          : order.deliveryLng ?? (restaurant ? restaurant.lng : null);
 
       etaMinutes = estimateEtaMinutes({
         fromLat: loc.lat,
@@ -48,7 +48,7 @@ async function buildOrderSnapshot(order) {
   }
 
   return {
-    order_id: order.id,
+    order_id: order._id,
     status: order.status,
     rider,
     eta_minutes: etaMinutes,
@@ -72,13 +72,9 @@ async function streamOrderTracking(req, res, next) {
   const user = req.user;
 
   let order;
+  let restaurant;
   try {
-    order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: {
-        restaurant: { select: { lat: true, lng: true } },
-      },
-    });
+    order = await Order.findById(orderId).lean();
     if (!order) {
       return next(errors.notFound('Order not found.', 'ORDER_NOT_FOUND'));
     }
@@ -91,6 +87,7 @@ async function streamOrderTracking(req, res, next) {
     if (user.role === 'rider' && order.assignedRiderId !== user.actorId) {
       return next(errors.forbidden('You do not have access to track this order.'));
     }
+    restaurant = await Restaurant.findById(order.restaurantId).lean();
   } catch (err) {
     return next(err);
   }
@@ -118,9 +115,8 @@ async function streamOrderTracking(req, res, next) {
     }
   };
 
-  // Initial snapshot immediately after connect
   try {
-    const snapshot = await buildOrderSnapshot(order);
+    const snapshot = await buildOrderSnapshot(order, restaurant);
     if (!closed) {
       res.write(formatSseEvent('order.snapshot', snapshot, eventSeq++));
     }
@@ -130,7 +126,7 @@ async function streamOrderTracking(req, res, next) {
         formatSseEvent(
           'order.snapshot',
           {
-            order_id: order.id,
+            order_id: order._id,
             status: order.status,
             rider: null,
             eta_minutes: null,
@@ -148,16 +144,12 @@ async function streamOrderTracking(req, res, next) {
       res.write(
         formatSseEvent(parsed.event || 'order.update', parsed.data || {}, eventSeq++)
       );
-    } catch (_) {
-      // Ignore malformed pub/sub message
-    }
+    } catch (_) {}
   });
 
   try {
     await sub.subscribe(channel);
-  } catch (_) {
-    // Keep connection alive with snapshot even if subscribe transiently fails
-  }
+  } catch (_) {}
 
   const heartbeat = setInterval(() => {
     if (!closed) {
