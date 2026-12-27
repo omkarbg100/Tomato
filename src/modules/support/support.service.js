@@ -2,6 +2,7 @@ const { Order, Restaurant, RiderOffer } = require('../../models');
 const { getRiderLocationSnapshot } = require('../locations/locations.service');
 const { estimateEtaMinutes } = require('../../utils/geo');
 const env = require('../../config/env');
+const logger = require('../../utils/logger');
 
 const DELAY_CATEGORY = {
   RESTAURANT_PREPARATION_DELAY: 'RESTAURANT_PREPARATION_DELAY',
@@ -185,6 +186,155 @@ async function getDelayInformationTool(order) {
   return classifyDelay({ order, riderLocation, offers });
 }
 
+const GROQ_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_order_status',
+      description: 'Read actual order status, payment status, and timestamps for the customer order.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_rider_location',
+      description: 'Read latest rider GPS coordinates and freshness/staleness.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'calculate_order_eta',
+      description: 'Calculate ETA in minutes from actual rider location data.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_delay_information',
+      description: 'Retrieve evidence-based delay classification and supporting facts.',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+];
+
+async function askGroqWithTools({ question, order, riderLocation, etaInfo, delayInfo }) {
+  const toolResults = {
+    get_order_status: {
+      order_id: order.id,
+      status: order.status,
+      payment_status: order.paymentStatus,
+      assigned_rider_id: order.assignedRiderId || null,
+      created_at: order.createdAt,
+      accepted_at: order.acceptedAt,
+      ready_at: order.readyAt,
+      picked_up_at: order.pickedUpAt,
+      delivered_at: order.deliveredAt,
+    },
+    get_rider_location: riderLocation || { available: false, reason: 'No rider location available.' },
+    calculate_order_eta: etaInfo,
+    get_delay_information: delayInfo,
+  };
+
+  const messages = [
+    {
+      role: 'system',
+      content:
+        'You are Tomato Live customer support. Answer concisely using ONLY facts returned by the provided tools. Never invent order status, rider location, or ETA. If data is missing or stale, say so clearly.',
+    },
+    { role: 'user', content: question },
+  ];
+
+  const calledTools = new Set();
+
+  for (let round = 0; round < 3; round++) {
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.AI_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: env.AI_MODEL || 'llama-3.3-70b-versatile',
+        messages,
+        tools: GROQ_TOOLS,
+        tool_choice: round === 0 ? 'auto' : 'none',
+        temperature: 0.1,
+        max_tokens: 250,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Groq API returned HTTP ${response.status}`);
+    }
+
+    const data = await response.json();
+    const choice = data.choices && data.choices[0] && data.choices[0].message;
+    if (!choice) {
+      throw new Error('Empty response from Groq API');
+    }
+
+    if (choice.tool_calls && choice.tool_calls.length > 0) {
+      messages.push(choice);
+      for (const tc of choice.tool_calls) {
+        const name = tc.function && tc.function.name;
+        const result = toolResults[name] || { error: `Unknown tool: ${name}` };
+        if (toolResults[name]) calledTools.add(name);
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          name,
+          content: JSON.stringify(result),
+        });
+      }
+      continue;
+    }
+
+    if (choice.content && choice.content.trim()) {
+      return {
+        answer: choice.content.trim(),
+        sources: calledTools.size > 0 ? [...calledTools] : Object.keys(toolResults),
+      };
+    }
+  }
+
+  throw new Error('Groq did not produce a final answer');
+}
+
+function buildDeterministicAnswer({ question, order, riderLocation, etaInfo, delayInfo }) {
+  const lowerQ = String(question || '').toLowerCase();
+  const askingWhyLate =
+    lowerQ.includes('late') || lowerQ.includes('delay') || lowerQ.includes('why');
+
+  if (askingWhyLate) {
+    let answer = `Order ${order.id} is currently ${order.status}. Delay classification: ${delayInfo.category}. ${delayInfo.facts.join(' ')}`;
+    if (etaInfo.eta_minutes !== null) {
+      answer += ` Estimated arrival time is approximately ${etaInfo.eta_minutes} minute(s).`;
+    } else {
+      answer += ` ETA is currently unavailable (${etaInfo.reason}).`;
+    }
+    return answer;
+  }
+
+  let answer = `Order ${order.id} is currently ${order.status}. Payment status: ${order.paymentStatus}.`;
+  if (order.assignedRiderId) {
+    if (riderLocation && !riderLocation.is_stale) {
+      answer += ` Your rider is assigned and last seen ${riderLocation.age_seconds}s ago at (${riderLocation.lat.toFixed(4)}, ${riderLocation.lng.toFixed(4)}).`;
+      if (etaInfo.eta_minutes !== null) {
+        answer += ` Estimated arrival time: ~${etaInfo.eta_minutes} minute(s) (straight-line approximation).`;
+      }
+    } else {
+      answer += ' Your rider is assigned, but live location is currently missing or stale.';
+    }
+  } else if (order.status === 'READY') {
+    answer += ' No rider has been assigned yet; dispatch is in progress.';
+  }
+  return answer;
+}
+
 async function answerSupportQuestion({ question, orderId, user }) {
   let resolvedOrderId = orderId;
   if (!resolvedOrderId) {
@@ -230,32 +380,50 @@ async function answerSupportQuestion({ question, orderId, user }) {
   const etaInfo = await calculateOrderEtaTool(order, riderLocation);
   const delayInfo = await getDelayInformationTool(order);
 
-  const lowerQ = String(question || '').toLowerCase();
-  const askingWhyLate =
-    lowerQ.includes('late') || lowerQ.includes('delay') || lowerQ.includes('why');
+  const defaultSources = [
+    'get_order_status',
+    'get_rider_location',
+    'calculate_order_eta',
+    'get_delay_information',
+  ];
 
   let answer;
-  if (askingWhyLate) {
-    answer = `Order ${order.id} is currently ${order.status}. Delay classification: ${delayInfo.category}. ${delayInfo.facts.join(' ')}`;
-    if (etaInfo.eta_minutes !== null) {
-      answer += ` Estimated arrival time is approximately ${etaInfo.eta_minutes} minute(s).`;
-    } else {
-      answer += ` ETA is currently unavailable (${etaInfo.reason}).`;
+  let sources = defaultSources;
+  let provider = 'deterministic_fallback';
+
+  if (env.AI_PROVIDER === 'groq' && env.AI_API_KEY) {
+    try {
+      const groqResult = await askGroqWithTools({
+        question,
+        order,
+        riderLocation,
+        etaInfo,
+        delayInfo,
+      });
+      answer = groqResult.answer;
+      sources = groqResult.sources;
+      provider = 'groq';
+    } catch (err) {
+      logger.warn('Groq support call failed; using deterministic fallback', {
+        orderId: order.id,
+        error: err.message,
+      });
+      answer = buildDeterministicAnswer({
+        question,
+        order,
+        riderLocation,
+        etaInfo,
+        delayInfo,
+      });
     }
   } else {
-    answer = `Order ${order.id} is currently ${order.status}. Payment status: ${order.paymentStatus}.`;
-    if (order.assignedRiderId) {
-      if (riderLocation && !riderLocation.is_stale) {
-        answer += ` Your rider is assigned and last seen ${riderLocation.age_seconds}s ago at (${riderLocation.lat.toFixed(4)}, ${riderLocation.lng.toFixed(4)}).`;
-        if (etaInfo.eta_minutes !== null) {
-          answer += ` Estimated arrival time: ~${etaInfo.eta_minutes} minute(s) (straight-line approximation).`;
-        }
-      } else {
-        answer += ' Your rider is assigned, but live location is currently missing or stale.';
-      }
-    } else if (order.status === 'READY') {
-      answer += ' No rider has been assigned yet; dispatch is in progress.';
-    }
+    answer = buildDeterministicAnswer({
+      question,
+      order,
+      riderLocation,
+      etaInfo,
+      delayInfo,
+    });
   }
 
   return {
@@ -266,20 +434,16 @@ async function answerSupportQuestion({ question, orderId, user }) {
     rider_location: riderLocation,
     eta_minutes: etaInfo.eta_minutes,
     delay: delayInfo,
-    sources: [
-      'get_order_status',
-      'get_rider_location',
-      'calculate_order_eta',
-      'get_delay_information',
-    ],
+    sources,
     grounded: true,
-    provider: env.AI_PROVIDER ? env.AI_PROVIDER : 'deterministic_fallback',
+    provider,
   };
 }
 
 module.exports = {
   DELAY_CATEGORY,
   classifyDelay,
+  askGroqWithTools,
   answerSupportQuestion,
   getOrderStatusTool,
   getRiderLocationTool,

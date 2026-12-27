@@ -4,7 +4,7 @@ const {
   computeSignature,
   verifyWebhookSignature,
 } = require('../../src/modules/payments/payments.service');
-const { classifyDelay } = require('../../src/modules/support/support.service');
+const { classifyDelay, askGroqWithTools } = require('../../src/modules/support/support.service');
 
 describe('Canonical payload hashing', () => {
   test('produces identical hash regardless of object key order', () => {
@@ -126,5 +126,66 @@ describe('Delay classifier', () => {
       offers: [],
     });
     expect(result.category).toBe('RIDER_LOCATION_STALE');
+  });
+});
+
+describe('Groq AI support tool-calling', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  test('executes Groq tool-calling loop using backend tool facts', async () => {
+    let callCount = 0;
+    global.fetch = jest.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      id: 'tc_1',
+                      type: 'function',
+                      function: { name: 'get_order_status', arguments: '{}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: 'Order o_1 is READY and waiting for rider pickup.',
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const result = await askGroqWithTools({
+      question: 'Where is my order?',
+      order: { id: 'o_1', status: 'READY', paymentStatus: 'SUCCEEDED' },
+      riderLocation: null,
+      etaInfo: { eta_minutes: null, reason: 'No rider location is currently available.' },
+      delayInfo: { category: 'UNKNOWN', facts: [] },
+    });
+
+    expect(callCount).toBe(2);
+    expect(result.answer).toContain('Order o_1 is READY');
+    expect(result.sources).toEqual(['get_order_status']);
   });
 });

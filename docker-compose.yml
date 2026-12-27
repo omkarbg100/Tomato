@@ -50,6 +50,9 @@ services:
       DISPATCH_MAX_RETRIES: 5
       OUTBOX_POLL_INTERVAL_MS: 500
       ESTIMATED_RIDER_SPEED_KMH: 15
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-llama-3.3-70b-versatile}
     ports:
       - "3000:3000"
     command: ["node", "src/server.js"]
@@ -84,6 +87,9 @@ services:
       DISPATCH_MAX_RETRIES: 5
       OUTBOX_POLL_INTERVAL_MS: 500
       ESTIMATED_RIDER_SPEED_KMH: 15
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-llama-3.3-70b-versatile}
     command: ["node", "src/workers/index.js"]
 
 volumes:
