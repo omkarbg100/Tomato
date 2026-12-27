@@ -17,7 +17,7 @@
 | Phase 3 | Rider Location (Redis GEO + 60s offline), BullMQ Dispatch, Atomic Reservations, 30s Timeout | ✅ Complete |
 | Phase 4 | Live Customer Tracking (SSE + Redis Pub/Sub) & ETA | ✅ Complete |
 | Phase 5 | Grounded AI Customer Support (Tools + Deterministic Fallback) & Delay Classification | ✅ Complete |
-| Phase 6 | Routes folder refactor (`src/routes/`), MongoDB migration, Docker E2E & Simulator verification | ✅ Complete |
+| Phase 6 | Routes folder refactor (`src/routes/`), MongoDB migration, Docker E2E, Simulator, `README.md` & `ARCHITECTURE.md` | ✅ Complete |
 
 ---
 
