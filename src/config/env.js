@@ -42,7 +42,7 @@ const env = {
   ETA_BUFFER_MINUTES: parsePositiveFloat(process.env.ETA_BUFFER_MINUTES, 2),
   AI_PROVIDER: (process.env.AI_PROVIDER || '').toLowerCase(),
   AI_API_KEY: process.env.AI_API_KEY || '',
-  AI_MODEL: process.env.AI_MODEL || 'llama-3.3-70b-versatile',
+  AI_MODEL: process.env.AI_MODEL || 'openai/gpt-oss-20b',
 };
 
 module.exports = env;

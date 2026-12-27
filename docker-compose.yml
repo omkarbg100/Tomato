@@ -52,7 +52,7 @@ services:
       ESTIMATED_RIDER_SPEED_KMH: 15
       AI_PROVIDER: ${AI_PROVIDER:-groq}
       AI_API_KEY: ${AI_API_KEY:-}
-      AI_MODEL: ${AI_MODEL:-llama-3.3-70b-versatile}
+      AI_MODEL: ${AI_MODEL:-openai/gpt-oss-20b}
     ports:
       - "3000:3000"
     command: ["node", "src/server.js"]
@@ -89,7 +89,7 @@ services:
       ESTIMATED_RIDER_SPEED_KMH: 15
       AI_PROVIDER: ${AI_PROVIDER:-groq}
       AI_API_KEY: ${AI_API_KEY:-}
-      AI_MODEL: ${AI_MODEL:-llama-3.3-70b-versatile}
+      AI_MODEL: ${AI_MODEL:-openai/gpt-oss-20b}
     command: ["node", "src/workers/index.js"]
 
 volumes:

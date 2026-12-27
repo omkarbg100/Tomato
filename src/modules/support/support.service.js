@@ -258,17 +258,17 @@ async function askGroqWithTools({ question, order, riderLocation, etaInfo, delay
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: env.AI_MODEL || 'llama-3.3-70b-versatile',
+        model: env.AI_MODEL || 'openai/gpt-oss-20b',
         messages,
-        tools: GROQ_TOOLS,
-        tool_choice: round === 0 ? 'auto' : 'none',
+        ...(round < 2 ? { tools: GROQ_TOOLS, tool_choice: 'auto' } : {}),
         temperature: 0.1,
-        max_tokens: 250,
+        max_tokens: 1024,
       }),
     });
 
     if (!response.ok) {
-      throw new Error(`Groq API returned HTTP ${response.status}`);
+      const errBody = await response.text().catch(() => '');
+      throw new Error(`Groq API returned HTTP ${response.status}: ${errBody.slice(0, 200)}`);
     }
 
     const data = await response.json();
@@ -278,7 +278,11 @@ async function askGroqWithTools({ question, order, riderLocation, etaInfo, delay
     }
 
     if (choice.tool_calls && choice.tool_calls.length > 0) {
-      messages.push(choice);
+      messages.push({
+        role: 'assistant',
+        content: choice.content || null,
+        tool_calls: choice.tool_calls,
+      });
       for (const tc of choice.tool_calls) {
         const name = tc.function && tc.function.name;
         const result = toolResults[name] || { error: `Unknown tool: ${name}` };
@@ -286,7 +290,6 @@ async function askGroqWithTools({ question, order, riderLocation, etaInfo, delay
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          name,
           content: JSON.stringify(result),
         });
       }
